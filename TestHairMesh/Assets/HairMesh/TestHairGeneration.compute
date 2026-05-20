@@ -1,0 +1,95 @@
+#pragma kernel CSMain
+
+struct GrassBlade
+{
+    float3 base;     // world-space root on the source triangle surface
+    float3 normal;   // surface normal  (primary growth axis)
+    float3 lean;     // unit vector in the surface plane, away from mesh centre
+    float  randLen;  // [0,1] raw random value — mapped to length scale in the vertex shader
+                     // (all-zero for degenerate / out-of-triangle cells)
+};
+
+StructuredBuffer<float3> _InputVertices;
+StructuredBuffer<int>    _InputIndices;
+RWStructuredBuffer<GrassBlade> _OutputBlades;
+
+int    _TriangleCount;
+int    _GrassPerRow;
+float3 _MeshCenter;
+float  _RandomSeed;          // integer seed cast to float by C#
+float  _PositionAmplitude;   // max random displacement from grid point (world units)
+
+// Seeded 2D → [0,1] hash.
+float Hash(float2 co, float seed)
+{
+    return frac(sin(dot(co + seed * 0.31830, float2(127.1, 311.7))) * 43758.5453);
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID)
+{
+    uint gridX    = id.x;
+    uint gridY    = id.y;
+    uint triIndex = id.z;
+
+    if (gridX >= (uint)_GrassPerRow ||
+        gridY >= (uint)_GrassPerRow ||
+        triIndex >= (uint)_TriangleCount)
+        return;
+
+    uint bladeIdx = triIndex * (uint)(_GrassPerRow * _GrassPerRow)
+                  + gridY    * (uint)_GrassPerRow
+                  + gridX;
+
+    float u = (gridX + 0.5f) / (float)_GrassPerRow;
+    float v = (gridY + 0.5f) / (float)_GrassPerRow;
+
+    uint baseIdx = triIndex * 3u;
+    float3 v0 = _InputVertices[_InputIndices[baseIdx + 0]];
+    float3 v1 = _InputVertices[_InputIndices[baseIdx + 1]];
+    float3 v2 = _InputVertices[_InputIndices[baseIdx + 2]];
+
+    float3 normal = normalize(cross(v1 - v0, v2 - v0));
+
+    if (u + v > 1.0f)
+    {
+        GrassBlade degen = (GrassBlade)0;
+        _OutputBlades[bladeIdx] = degen;
+        return;
+    }
+
+    float3 center = v0 * (1.0f - u - v) + v1 * u + v2 * v;
+
+    // Lean: radial direction from mesh centre projected onto surface plane
+    float3 radial  = center - _MeshCenter;
+    float3 leanDir = radial - dot(radial, normal) * normal;
+    float  leanLen = length(leanDir);
+
+    if (leanLen < 0.001f)
+    {
+        float3 fwd = float3(0, 0, 1);
+        leanDir = fwd - dot(fwd, normal) * normal;
+        leanLen = length(leanDir);
+        if (leanLen < 0.001f) { leanDir = float3(1, 0, 0); leanLen = 1.0f; }
+    }
+    float3 lean = leanDir / leanLen;
+
+    // Random values — three independent samples from the cell UV + seed
+    float2 cellUV = float2(u + (float)triIndex * 0.017, v);
+    float r1 = Hash(cellUV,                        _RandomSeed);           // lean-axis offset
+    float r2 = Hash(cellUV + float2(1.0, 0.0),    _RandomSeed);           // side-axis offset
+    float r3 = Hash(cellUV + float2(0.0, 1.0),    _RandomSeed);           // length
+
+    // Position offset in the surface plane along lean axis and its perpendicular.
+    // cross(normal, lean) is unit-length because normal ⊥ lean and both are unit vectors.
+    float3 sideAxis = cross(normal, lean);
+    center += lean     * (r1 * 2.0f - 1.0f) * _PositionAmplitude;
+    center += sideAxis * (r2 * 2.0f - 1.0f) * _PositionAmplitude;
+
+    GrassBlade blade;
+    blade.base    = center;
+    blade.normal  = normal;
+    blade.lean    = lean;
+    blade.randLen = r3;
+    _OutputBlades[bladeIdx] = blade;
+}
